@@ -36,3 +36,5 @@ jbi_paper/overleaf_temp/main.bbl
 jbi_paper/overleaf_temp/main.blg
 jbi_paper/overleaf_temp/main.log
 jbi_paper/overleaf_temp/main.spl
+
+venv/
