@@ -230,17 +230,20 @@ class GraphAnalyzer:
                 entry = edge_map[edge_key]
                 entry["evidence_count"] += assertion.get("evidence_count", 0)
 
-                # Merge PMID -> sentences, deduplicating sentences
+                # Merge PMID -> sentences (each {sentence_id, sentence}),
+                # deduplicating by sentence_id so the same sentence isn't repeated.
                 for pmid, pmid_info in assertion.get("pmid_data", {}).items():
                     sentences = pmid_info.get("sentences", [])
                     if pmid not in entry["pmid_data"]:
                         entry["pmid_data"][pmid] = list(sentences)
                     else:
-                        existing = set(entry["pmid_data"][pmid])
+                        existing_ids = set(
+                            s.get("sentence_id") for s in entry["pmid_data"][pmid]
+                        )
                         for s in sentences:
-                            if s not in existing:
+                            if s.get("sentence_id") not in existing_ids:
                                 entry["pmid_data"][pmid].append(s)
-                                existing.add(s)
+                                existing_ids.add(s.get("sentence_id"))
 
             cytoscape_edges = []
             for edge_key in sorted(edge_map.keys()):

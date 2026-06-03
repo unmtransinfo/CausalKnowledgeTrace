@@ -401,13 +401,17 @@ class DatabaseOperations:
                 execute_query_with_logging(cursor, query, [batch_pmids, batch_sentence_ids])
                 results = cursor.fetchall()
 
-                # Create mapping dictionary: PMID -> list of unique sentences
+                # Create mapping dictionary: PMID -> list of {sentence_id, sentence}
                 for row in results:
                     pmid = str(row[0])  # Ensure PMID is string
+                    sentence_id = str(row[1])  # sentence_id is text in the database
                     sentence = row[2]
                     if pmid not in pmid_sentences:
                         pmid_sentences[pmid] = []
-                    pmid_sentences[pmid].append(sentence)
+                    pmid_sentences[pmid].append({
+                        "sentence_id": sentence_id,
+                        "sentence": sentence,
+                    })
 
             except psycopg2.errors.InFailedSqlTransaction:
                 # Transaction already failed from a previous error - skip sentence fetching
@@ -418,9 +422,16 @@ class DatabaseOperations:
                 print(f"⚠ Error in batch {i//BATCH_SIZE + 1}, continuing with next batch...")
                 continue
 
-        # Remove duplicate sentences for each PMID to optimize storage
+        # Remove duplicate sentences for each PMID (dedupe by sentence_id) to optimize storage
         for pmid in pmid_sentences:
-            pmid_sentences[pmid] = list(set(pmid_sentences[pmid]))
+            seen_ids = set()
+            unique_items = []
+            for item in pmid_sentences[pmid]:
+                sid = item.get("sentence_id")
+                if sid not in seen_ids:
+                    seen_ids.add(sid)
+                    unique_items.append(item)
+            pmid_sentences[pmid] = unique_items
 
         print(f"Successfully fetched sentences for {len(pmid_sentences)} PMIDs")
         return pmid_sentences

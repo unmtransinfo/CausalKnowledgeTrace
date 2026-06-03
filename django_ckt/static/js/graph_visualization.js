@@ -400,8 +400,23 @@
     var currentEvidencePage = 1;
     var currentEvidenceFilter = '';
 
+    // Normalize a pmid_data sentence list to an array of {sentence_id, sentence}.
+    // Backward-compatible: older graphs store a plain array of sentence strings.
+    function normalizeSentences(sentenceList) {
+        if (!sentenceList) return [];
+        return sentenceList.map(function(s) {
+            if (typeof s === 'string') {
+                return { sentence_id: '', sentence: s };
+            }
+            return {
+                sentence_id: s.sentence_id != null ? String(s.sentence_id) : '',
+                sentence: s.sentence != null ? s.sentence : '',
+            };
+        });
+    }
+
     function buildEvidenceRows(edgeDataArray) {
-        // edgeDataArray: array of { fromLabel, predicate, toLabel, pmid, sentence }
+        // edgeDataArray: array of { fromLabel, predicate, toLabel, pmid, sentenceId, sentence }
         var rows = [];
         edgeDataArray.forEach(function(edgeInfo) {
             var rawData = edgeInfo.rawData || {};
@@ -420,30 +435,36 @@
                     predicate: predicate,
                     toNode: toLabel + toCui,
                     pmid: '—',
+                    sentenceId: '—',
                     sentence: '—',
                 });
             } else {
                 pmids.forEach(function(pmid) {
-                    var sentences = pmidData[pmid] || [];
+                    var sentences = normalizeSentences(pmidData[pmid]);
                     if (sentences.length === 0) {
                         rows.push({
                             fromNode: fromLabel + fromCui,
                             predicate: predicate,
                             toNode: toLabel + toCui,
                             pmid: pmid,
+                            sentenceId: '—',
                             sentence: '—',
                         });
                     } else {
                         // Combine all sentences for this PMID into one row
-                        var combinedSentence = sentences.join(' ');
+                        var combinedSentence = sentences.map(function(s) { return s.sentence; }).join(' ');
                         if (combinedSentence.length > 300) {
                             combinedSentence = combinedSentence.substring(0, 300) + '...';
                         }
+                        var sentenceIds = sentences
+                            .map(function(s) { return s.sentence_id; })
+                            .filter(function(id) { return id !== ''; });
                         rows.push({
                             fromNode: fromLabel + fromCui,
                             predicate: predicate,
                             toNode: toLabel + toCui,
                             pmid: pmid,
+                            sentenceId: sentenceIds.length ? sentenceIds.join(', ') : '—',
                             sentence: combinedSentence,
                         });
                     }
@@ -461,6 +482,7 @@
                    r.predicate.toLowerCase().indexOf(q) !== -1 ||
                    r.toNode.toLowerCase().indexOf(q) !== -1 ||
                    r.pmid.toLowerCase().indexOf(q) !== -1 ||
+                   r.sentenceId.toLowerCase().indexOf(q) !== -1 ||
                    r.sentence.toLowerCase().indexOf(q) !== -1;
         });
     }
@@ -481,11 +503,11 @@
 
         html += '<div class="evidence-table-wrap"><table class="evidence-table">';
         html += '<thead><tr>';
-        html += '<th>From Node</th><th>Predicate</th><th>To Node</th><th>PMID</th><th>Causal Sentences</th>';
+        html += '<th>From Node</th><th>Predicate</th><th>To Node</th><th>PMID</th><th>Sentence ID</th><th>Causal Sentences</th>';
         html += '</tr></thead><tbody>';
 
         if (pageRows.length === 0) {
-            html += '<tr><td colspan="5" style="text-align:center;color:#999;">No matching records found.</td></tr>';
+            html += '<tr><td colspan="6" style="text-align:center;color:#999;">No matching records found.</td></tr>';
         } else {
             pageRows.forEach(function(r) {
                 var pmidCell = r.pmid !== '—'
@@ -496,6 +518,7 @@
                 html += '<td>' + escapeHtml(r.predicate) + '</td>';
                 html += '<td>' + escapeHtml(r.toNode) + '</td>';
                 html += '<td>' + pmidCell + '</td>';
+                html += '<td>' + escapeHtml(r.sentenceId) + '</td>';
                 html += '<td class="sentence-cell">' + escapeHtml(r.sentence) + '</td>';
                 html += '</tr>';
             });
@@ -643,11 +666,19 @@
                 pmidLines = "<div class='pmid-sentence-line'><span class='sentence-part'>No evidence available.</span></div>";
             } else {
                 pmids.forEach(function(pmid) {
-                    var sentences = pmidData[pmid] || [];
-                    var sentenceText = sentences.length > 0 ? sentences.join(' ') : 'No extracted sentence.';
+                    var sentences = normalizeSentences(pmidData[pmid]);
+                    var sentenceText = sentences.length > 0
+                        ? sentences.map(function(s) { return s.sentence; }).join(' ')
+                        : 'No extracted sentence.';
+                    var sentenceIds = sentences
+                        .map(function(s) { return s.sentence_id; })
+                        .filter(function(id) { return id !== ''; });
+                    var sentenceIdPart = sentenceIds.length
+                        ? " <span class='sentence-id-part'>[Sentence ID: " + escapeHtml(sentenceIds.join(', ')) + "]</span>"
+                        : '';
                     pmidLines += "<div class='pmid-sentence-line'>"
                         + "<span class='pmid-part'><a href='https://pubmed.ncbi.nlm.nih.gov/" + escapeHtml(pmid)
-                        + "' target='_blank' class='pmid-link'>" + escapeHtml(pmid) + "</a>:</span> "
+                        + "' target='_blank' class='pmid-link'>" + escapeHtml(pmid) + "</a>:</span>" + sentenceIdPart + " "
                         + "<span class='sentence-part'>" + escapeHtml(sentenceText) + "</span></div>";
                 });
             }
@@ -684,6 +715,7 @@
             + ".pmid-sentence-line{margin:8px 0;padding:10px;background-color:white;border-radius:3px;"
             + "border-left:3px solid #28a745;line-height:1.5;word-wrap:break-word;overflow-wrap:break-word;}\n"
             + ".pmid-part{font-weight:bold;}\n"
+            + ".sentence-id-part{color:#6c757d;font-size:0.85em;font-style:italic;}\n"
             + ".sentence-part{color:#495057;}\n"
             + ".pmid-link{color:#007bff;text-decoration:none;padding:2px 4px;margin:1px;border-radius:3px;"
             + "background-color:#f8f9fa;border:1px solid #dee2e6;display:inline-block;}\n"
