@@ -44,12 +44,17 @@ def set_cached(G, label, value):
 
 
 def cached_count_cycles(G):
-    """count_cycles with caching."""
+    """count_cycles with caching. Returns the int cycle total.
+
+    count_cycles now returns a (total, capped) tuple; we cache and return
+    the int total only (the capped flag is surfaced where it matters via
+    analyze_cycles).
+    """
     cached = get_cached(G, 'count_cycles')
     if cached is not None:
         return cached
-    result = count_cycles(G)
-    return set_cached(G, 'count_cycles', result)
+    total, _capped = count_cycles(G)
+    return set_cached(G, 'count_cycles', total)
 
 
 # ── Stage 1: Cytoscape JSON → NetworkX DiGraph ───────────────────────
@@ -165,16 +170,17 @@ def analyze_cycles(G, max_sample=None):
         return {
             'total_cycles': 0, 'nodes_in_cycles': 0,
             'node_participation': [], 'sampled_cycles': [],
-            'length_distribution': {},
+            'length_distribution': {}, 'capped': False,
         }
 
-    total, node_counts, length_dist, sampled = count_cycles_with_participation(G, max_sample)
+    total, node_counts, length_dist, sampled, capped = count_cycles_with_participation(G, max_sample)
 
     # Cache the total so compute_total_cycles / cached_count_cycles can reuse it
     set_cached(G, 'count_cycles', total)
 
     return {
         'total_cycles': total,
+        'capped': capped,
         'nodes_in_cycles': len(node_counts),
         'node_participation': [
             {'node': n, 'count': c} for n, c in node_counts.most_common(20)
@@ -201,7 +207,7 @@ def analyze_node_removal(G, custom_nodes=None):
     for node in existing:
         H = G.copy()
         H.remove_node(node)
-        cycles_after = count_cycles(H)
+        cycles_after, _capped = count_cycles(H)
         removed = baseline_cycles - cycles_after
         pct = (removed / baseline_cycles * 100) if baseline_cycles else 0
         scc_s = get_scc_stats(H)
@@ -221,7 +227,7 @@ def analyze_node_removal(G, custom_nodes=None):
             reduced.remove_node(node)
 
     combined_stats = get_scc_stats(reduced)
-    combined_cycles = count_cycles(reduced)
+    combined_cycles, _capped = count_cycles(reduced)
     is_dag = nx.is_directed_acyclic_graph(reduced)
 
     return {
@@ -253,7 +259,7 @@ def analyze_post_removal(G_original, G_reduced):
     top_candidates = []
     if not is_dag and sccs_reduced:
         try:
-            _, node_counts, _, _ = count_cycles_with_participation(G_reduced, 200)
+            _, node_counts, _, _, _ = count_cycles_with_participation(G_reduced, 200)
             top_candidates = [
                 {'node': n, 'count': c} for n, c in node_counts.most_common(20)
             ]
