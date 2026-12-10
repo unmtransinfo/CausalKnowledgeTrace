@@ -86,8 +86,12 @@ class GraphAnalyzer:
         if yaml_config_data and 'thresholds_by_degree' in yaml_config_data:
             thresholds_by_degree = yaml_config_data['thresholds_by_degree']
 
+        # Embed sentences in output files? (off by default; loaded on demand)
+        self.include_sentences = bool(yaml_config_data.get('include_sentences', False)) if yaml_config_data else False
+
         # Initialize database operations with predication types, degree, blocklist_cuis, and thresholds_by_degree
-        self.db_ops = DatabaseOperations(self.config, threshold, self.timing_data, predication_types, degree, blocklist_cuis, thresholds_by_degree)
+        self.db_ops = DatabaseOperations(self.config, threshold, self.timing_data, predication_types, degree, blocklist_cuis, thresholds_by_degree,
+                                         include_sentences=self.include_sentences)
 
         # Create output directory
         self.output_dir.mkdir(parents=True, exist_ok=True)
@@ -229,10 +233,21 @@ class GraphAnalyzer:
                         "object_cui": object_cui,
                         "evidence_count": 0,
                         "pmid_data": {},
+                        "cui_pairs": [],
                     }
 
                 entry = edge_map[edge_key]
                 entry["evidence_count"] += assertion.get("evidence_count", 0)
+
+                # Every (subject CUI, object CUI) pair merged into this display
+                # edge, e.g. several exposure CUIs shown as one node. The web
+                # app uses these to load the edge's evidence on demand.
+                pair = [subject_cui, object_cui]
+                if pair not in entry["cui_pairs"]:
+                    entry["cui_pairs"].append(pair)
+
+                if not self.include_sentences:
+                    continue
 
                 # Merge PMID -> sentences, deduplicating sentences
                 for pmid, pmid_info in assertion.get("pmid_data", {}).items():
@@ -250,31 +265,47 @@ class GraphAnalyzer:
             for edge_key in sorted(edge_map.keys()):
                 source, predicate, target = edge_key
                 ed = edge_map[edge_key]
-                cytoscape_edges.append({
-                    "data": {
-                        "id": f"{source}__{predicate}__{target}",
-                        "source": source,
-                        "target": target,
-                        "predicate": ed["predicate"],
-                        "subject_name": ed["subject_name"],
-                        "subject_cui": ed["subject_cui"],
-                        "object_name": ed["object_name"],
-                        "object_cui": ed["object_cui"],
-                        "evidence_count": ed["evidence_count"],
-                        "pmid_data": ed["pmid_data"],
-                    }
-                })
+                edge_data = {
+                    "id": f"{source}__{predicate}__{target}",
+                    "source": source,
+                    "target": target,
+                    "predicate": ed["predicate"],
+                    "subject_name": ed["subject_name"],
+                    "subject_cui": ed["subject_cui"],
+                    "object_name": ed["object_name"],
+                    "object_cui": ed["object_cui"],
+                    "evidence_count": ed["evidence_count"],
+                    "cui_pairs": ed["cui_pairs"],
+                }
+                if self.include_sentences:
+                    edge_data["pmid_data"] = ed["pmid_data"]
+                else:
+                    # Sentences are fetched by the web app when the edge is clicked
+                    edge_data["evidence_lazy"] = True
+                cytoscape_edges.append({"data": edge_data})
 
             cytoscape_data = {
                 "elements": {
                     "nodes": cytoscape_nodes,
                     "edges": cytoscape_edges,
-                }
+                },
+                "metadata": {
+                    "degree": self.degree,
+                    "thresholds_by_hop": {
+                        str(h): self.db_ops.threshold_for_hop(h) for h in range(1, self.degree + 1)},
+                    "predication_types": list(self.db_ops.predication_types),
+                    "query_backend": self.db_ops.backend,
+                    "evidence_embedded": self.include_sentences,
+                },
             }
 
             cytoscape_filename = self.get_cytoscape_filename()
             with open(self.output_dir / cytoscape_filename, "w", encoding="utf-8") as f:
-                json.dump(cytoscape_data, f, indent=2, ensure_ascii=False)
+                if self.include_sentences:
+                    json.dump(cytoscape_data, f, indent=2, ensure_ascii=False)
+                else:
+                    # Compact: no indentation whitespace in a file meant for machines
+                    json.dump(cytoscape_data, f, ensure_ascii=False, separators=(",", ":"))
 
             print(f"Cytoscape.js JSON saved: {self.output_dir}/{cytoscape_filename}")
             print(f"  Nodes: {len(cytoscape_nodes)}, Edges: {len(cytoscape_edges)}")
@@ -368,12 +399,11 @@ class GraphAnalyzer:
                 'pmid_refs': []
             }
 
-            # Build PMID references list
+            # Build PMID references list: every supporting PMID, whether or not
+            # its sentences were embedded (they are not by default).
             pmid_data = assertion.get('pmid_data', {})
-            for pmid, pmid_info in pmid_data.items():
-                sentences = pmid_info.get('sentences', [])
-                if sentences:
-                    compact_assertion['pmid_refs'].append(pmid)
+            for pmid in pmid_data.keys():
+                compact_assertion['pmid_refs'].append(pmid)
 
             optimized['assertions'].append(compact_assertion)
 
