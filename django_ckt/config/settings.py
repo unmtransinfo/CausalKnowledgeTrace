@@ -309,6 +309,16 @@ if IS_PRODUCTION:
             'LOCATION': 'django_cache_table',
         }
     }
+elif os.environ.get('REDIS_URL'):
+    # Development with a Redis container: the cache must be shared between the
+    # web process and the graph worker, so job status is visible to both.
+    CACHES = {
+        'default': {
+            'BACKEND': 'django_redis.cache.RedisCache',
+            'LOCATION': os.environ['REDIS_URL'],
+            'OPTIONS': {'CLIENT_CLASS': 'django_redis.client.DefaultClient'},
+        }
+    }
 else:
     # In development, use local memory cache (in-memory, no database table needed)
     # This works for single-process development server and persists during the session
@@ -320,5 +330,22 @@ else:
                 'MAX_ENTRIES': 1000,
             }
         }
+    }
+
+# ---------------------------------------------------------------------------
+# Graph-creation job queue
+# ---------------------------------------------------------------------------
+# GRAPH_QUEUE_BACKEND=rq sends graph jobs to a Redis queue served by a
+# separate worker (`python manage.py rqworker graphs`). Anything else (the
+# default) keeps the old in-process thread, so existing deployments that do
+# not set the variable behave exactly as before.
+GRAPH_QUEUE_BACKEND = os.environ.get('GRAPH_QUEUE_BACKEND', 'thread').strip().lower()
+if GRAPH_QUEUE_BACKEND == 'rq':
+    INSTALLED_APPS.append('django_rq')
+    RQ_QUEUES = {
+        'graphs': {
+            'URL': os.environ.get('REDIS_URL', 'redis://localhost:6379/0'),
+            'DEFAULT_TIMEOUT': int(os.environ.get('GRAPH_CREATION_TIMEOUT', '7200')) + 600,
+        },
     }
 
