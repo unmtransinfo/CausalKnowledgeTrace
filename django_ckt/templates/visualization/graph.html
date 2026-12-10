@@ -123,8 +123,9 @@
     const removeNodeUrl = '{% url "visualization:remove_node" %}';
     const removeEdgeUrl = '{% url "visualization:remove_edge" %}';
     const undoUrl = '{% url "visualization:undo" %}';
+    const edgeEvidenceUrl = '{% url "visualization:edge_evidence" %}';
     const csrfToken = '{{ csrf_token }}';
 </script>
-<script src="{% static 'js/graph_visualization.js' %}?v=7"></script>
+<script src="{% static 'js/graph_visualization.js' %}?v=8"></script>
 {% endblock %}
 
