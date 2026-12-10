@@ -37,6 +37,8 @@ psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "\dt filtered.*"
 
 # Verify data was actually restored
 echo "Verifying data counts..."
-psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT 'predication' as table, COUNT(*) FROM filtered.predication UNION ALL SELECT 'subject_search', COUNT(*) FROM filtered.subject_search UNION ALL SELECT 'object_search', COUNT(*) FROM filtered.object_search UNION ALL SELECT 'sentence', COUNT(*) FROM public.sentence;"
+# Counting the large tables can take longer than the server's statement_timeout,
+# so turn it off for this one session only.
+PGOPTIONS="-c statement_timeout=0" psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT 'predication' as table, COUNT(*) FROM filtered.predication UNION ALL SELECT 'subject_search', COUNT(*) FROM filtered.subject_search UNION ALL SELECT 'object_search', COUNT(*) FROM filtered.object_search UNION ALL SELECT 'sentence', COUNT(*) FROM public.sentence;"
 
 echo "Database restore completed successfully!"
