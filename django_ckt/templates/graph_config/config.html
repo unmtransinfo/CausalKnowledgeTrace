@@ -166,6 +166,21 @@
                             </select>
                         </div>
 
+                        <!-- Build options -->
+                        <div class="mb-3">
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="include_sentences" name="include_sentences">
+                                <label class="form-check-label label-with-tooltip" for="include_sentences">Embed evidence sentences in files<i class="fas fa-question-circle tooltip-icon"></i>
+                                    <span class="tooltip-text">Off (recommended): sentences load when you click an edge, so graphs build faster and files stay small. Turn on only if you need the sentences inside the downloaded files, e.g. for R scripts.</span>
+                                </label>
+                            </div>
+                            <div class="form-check">
+                                <input class="form-check-input" type="checkbox" id="force_rebuild" name="force_rebuild">
+                                <label class="form-check-label label-with-tooltip" for="force_rebuild">Rebuild even if already built<i class="fas fa-question-circle tooltip-icon"></i>
+                                    <span class="tooltip-text">By default, a graph already built with exactly these settings is reused instead of being built again.</span>
+                                </label>
+                            </div>
+                        </div>
 
                     </div>
 
@@ -277,7 +292,7 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="{% static 'js/graph_config.js' %}"></script>
+<script src="{% static 'js/graph_config.js' %}?v=2"></script>
 <script>
     // Set URL endpoints for JavaScript (must be after graph_config.js loads)
     searchCuiUrl = '{% url "graph_config:search_cui" %}';
