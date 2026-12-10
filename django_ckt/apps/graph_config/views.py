@@ -10,24 +10,19 @@ from apps.core.models import SubjectSearch, ObjectSearch
 import json
 import yaml
 import os
-import subprocess
 import logging
-import threading
+import tempfile
 import uuid
 from datetime import datetime
 from django.utils import timezone
-from django.core.cache import cache
+
+from . import jobs
 
 logger = logging.getLogger(__name__)
 
-def _get_task(task_id):
-    """Get task from cache (shared across Gunicorn workers)"""
-    data = cache.get(f'graph_task_{task_id}')
-    return json.loads(data) if data else None
-
-def _set_task(task_id, task_data):
-    """Set task in cache with 1 hour timeout"""
-    cache.set(f'graph_task_{task_id}', json.dumps(task_data), timeout=3600)
+# Kept as thin wrappers for any caller that still imports them
+_get_task = jobs.get_task
+_set_task = jobs.set_task
 
 
 class _IndentedListDumper(yaml.Dumper):
@@ -209,20 +204,27 @@ def generate_graph(request):
             'degree': degree,
             'predication_type': predication_type,
             'SemMedDBD_version': semmeddb_version,
+            # Sentences are loaded on demand in the viewer; embedding them
+            # makes the build much slower and the files much larger.
+            'include_sentences': bool(data.get('include_sentences', False)),
         }
+        force_rebuild = bool(data.get('force', False))
 
         # Create a unique task ID for tracking this graph creation
         task_id = str(uuid.uuid4())
 
-        # Write config to user_input.yaml (synced to host via volume mount)
+        # Keep writing user_input.yaml as a record of the last request (it is
+        # synced to the host via volume mount). The job itself uses its own
+        # private copy, so concurrent requests cannot overwrite each other.
         yaml_path = os.path.join(os.path.dirname(settings.BASE_DIR), 'user_input.yaml')
         if str(settings.BASE_DIR.parent) == '/':
             yaml_path = os.path.join(str(settings.BASE_DIR), 'user_input.yaml')
-
-        # Save configuration to YAML file
-        with open(yaml_path, 'w') as f:
-            yaml.dump(config, f, Dumper=_IndentedListDumper,
-                      default_flow_style=False, sort_keys=False)
+        try:
+            with open(yaml_path, 'w') as f:
+                yaml.dump(config, f, Dumper=_IndentedListDumper,
+                          default_flow_style=False, sort_keys=False)
+        except OSError:
+            logger.warning("Could not write %s (not needed by the job)", yaml_path)
 
         # Build a descriptive graph name for the notification
         graph_name = f"{exposure_name}_to_{outcome_name}_degree{degree}"
@@ -248,97 +250,72 @@ def generate_graph(request):
         else:
             pushkin_script = pushkin_py
             
+        result_dir = os.path.join(project_root, 'graph_creation', 'result')
+        base_info = {
+            'graph_name': graph_name,
+            'exposure_name': exposure_name,
+            'outcome_name': outcome_name,
+            'degree': degree,
+        }
+        fingerprint = jobs.config_fingerprint(config)
+
+        # 1. Same settings already built and files still on disk: reuse them.
+        if not force_rebuild:
+            manifest = jobs.find_reusable_result(result_dir, graph_name, fingerprint)
+            if manifest:
+                message = (f'Graph "{graph_name}" was already built with these settings '
+                           f'({manifest.get("built_at", "")[:16].replace("T", " ")} UTC). '
+                           f'Reusing it.')
+                jobs.set_task(task_id, dict(base_info, status='completed', reused=True,
+                                            message=message))
+                return JsonResponse(dict(base_info, success=True, status='completed',
+                                         reused=True, task_id=task_id, message=message))
+
+            # 2. Identical request already queued or running: follow that one.
+            running = jobs.running_task_for(fingerprint)
+            if running:
+                return JsonResponse(dict(base_info, success=True, status='running',
+                                         task_id=running,
+                                         message=f'An identical request for "{graph_name}" '
+                                                 f'is already in progress. Following it.'))
+
+        # 3. Otherwise start a new build.
+        # The YAML path is added by the job; the password travels in env.
         cmd = [
             'python', pushkin_script,
-            '--yaml-config', yaml_path,
             '--dbname', db_name,
             '--user', db_user,
-            '--password', db_password,
             '--host', db_host,
             '--port', db_port,
+            '--output-dir', result_dir,
             '--verbose',
         ]
-
-        _set_task(task_id, {
-            'status': 'running',
+        job = {
+            'cmd': cmd,
+            'cwd': project_root,
+            'env': {
+                'DB_PASSWORD': db_password,
+                'GRAPH_STATEMENT_TIMEOUT': jobs.GRAPH_STATEMENT_TIMEOUT,
+            },
             'graph_name': graph_name,
-            'exposure_name': exposure_name,
-            'outcome_name': outcome_name,
-            'degree': degree,
-            'message': f'Graph generation for "{graph_name}" (Degree {degree}) is in progress...',
-            'started_at': timezone.now().isoformat(),
-        })
+            'result_dir': result_dir,
+            'fingerprint': fingerprint,
+            'config': config,
+        }
 
-        # Run the command asynchronously in a background thread
-        def _run_graph_creation():
-            try:
-                logger.info(f"Starting graph creation: {graph_name}")
-                
-                # Increase timeout for degree 3+ graphs
-                timeout_seconds = 7200 if degree >= 3 else 3600  # 2 hours for degree 3+, 1 hour for others
+        jobs.set_task(task_id, dict(
+            base_info, status='queued',
+            message=f'Graph generation for "{graph_name}" (Degree {degree}) is queued...',
+            queued_at=timezone.now().isoformat()))
+        jobs.mark_inflight(fingerprint, task_id)
+        backend = jobs.enqueue_graph_job(task_id, job)
+        logger.info("Graph job %s for %s started via %s", task_id, graph_name, backend)
 
-                result = subprocess.run(
-                    cmd,
-                    cwd=project_root,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                )
-                
-                if result.returncode == 0:
-                    logger.info(f"✓ Graph created successfully: {graph_name}")
-                    _set_task(task_id, {
-                        'status': 'completed',
-                        'graph_name': graph_name,
-                        'exposure_name': exposure_name,
-                        'outcome_name': outcome_name,
-                        'degree': degree,
-                        'message': f'Graph "{graph_name}" created successfully.',
-                    })
-                else:
-                    logger.error(f"✗ Graph creation failed: {graph_name}")
-                    _set_task(task_id, {
-                        'status': 'failed',
-                        'graph_name': graph_name,
-                        'exposure_name': exposure_name,
-                        'outcome_name': outcome_name,
-                        'degree': degree,
-                        'message': f'Graph creation failed. Error: {result.stderr[:200] if result.stderr else "Unknown error"}',
-                    })
-                    
-            except subprocess.TimeoutExpired:
-                timeout_hours = timeout_seconds / 3600
-                logger.error(f"✗ Graph creation timed out: {graph_name} after {timeout_hours} hours")
-                _set_task(task_id, {
-                    'status': 'failed',
-                    'graph_name': graph_name,
-                    'exposure_name': exposure_name,
-                    'outcome_name': outcome_name,
-                    'degree': degree,
-                    'message': f'Graph creation timed out after {timeout_hours} hours. Degree {degree} graphs may require more time or resources.'
-                })
-            except Exception as exc:
-                logger.error(f"✗ Graph creation error: {graph_name} - {str(exc)}")
-                _set_task(task_id, {
-                    'status': 'failed',
-                    'graph_name': graph_name,
-                    'message': f'Unexpected error: {str(exc)}'
-                })
-
-        thread = threading.Thread(target=_run_graph_creation, daemon=True)
-        thread.start()
-
-        return JsonResponse({
-            'success': True,
-            'status': 'running',
-            'task_id': task_id,
-            'message': f'Graph generation for "{graph_name}" has been started. This may take several minutes.',
-            'graph_name': graph_name,
-            'exposure_name': exposure_name,
-            'outcome_name': outcome_name,
-            'degree': degree,
-            'config_path': str(yaml_path),
-        })
+        return JsonResponse(dict(
+            base_info, success=True, status='queued', task_id=task_id,
+            message=f'Graph generation for "{graph_name}" has been started. '
+                    f'This may take several minutes.',
+            config_path=str(yaml_path)))
     except Exception as e:
         return JsonResponse({
             'success': False,
