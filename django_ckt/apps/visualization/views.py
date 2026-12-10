@@ -5,8 +5,10 @@ import copy
 import json
 import logging
 import os
+import re
 
 from django.conf import settings
+from django.db import connection
 from django.http import JsonResponse
 from django.views.decorators.http import require_http_methods
 from django.views.generic import TemplateView
@@ -260,6 +262,110 @@ def undo_removal(request):
         })
     except Exception as e:
         logger.exception("Error undoing removal")
+        return JsonResponse({'success': False, 'error': str(e)}, status=400)
+
+
+# ── Evidence on demand ──
+# Graph files no longer embed every evidence sentence (that made them
+# 100-400 MB). The viewer asks for an edge's sentences when it is clicked.
+
+EVIDENCE_MAX_EDGES = 300          # edges per request
+EVIDENCE_MAX_ROWS_PER_EDGE = 500  # sentences per CUI pair per request
+_CUI_RE = re.compile(r'^[A-Za-z0-9_.:|-]{1,64}$')
+_PREDICATE_RE = re.compile(r'^[A-Za-z_]{1,40}$')
+_IDENT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,62}$')
+
+
+def _table(schema_key, table_key):
+    """Schema-qualified table name from settings.DB_CONFIG, validated."""
+    schema = settings.DB_CONFIG[schema_key]
+    table = settings.DB_CONFIG[table_key]
+    if not (_IDENT_RE.match(schema) and _IDENT_RE.match(table)):
+        raise ValueError('Invalid table name in DB configuration')
+    return f'{schema}.{table}'
+
+
+@require_http_methods(["POST"])
+def edge_evidence(request):
+    """Return PMIDs and sentences for one or more edges.
+
+    Body: {"edges": [{"key": str, "predicate": str, "cui_pairs": [[subj, obj], ...]}],
+           "per_edge_limit": int}
+    Response: {"success": true, "evidence": {key: {"pmid_data": {pmid: [sentences]},
+                                                    "truncated": bool}}}
+
+    Most recent papers (highest PMID) come first. Uses the predication_spo_idx
+    index created by doc/perf/01_build_edge_summary.sql.
+    """
+    try:
+        data = json.loads(request.body or b'{}')
+        edges = data.get('edges') or []
+        if not isinstance(edges, list) or not edges:
+            return JsonResponse({'success': False, 'error': 'No edges given'}, status=400)
+        if len(edges) > EVIDENCE_MAX_EDGES:
+            return JsonResponse({'success': False,
+                                 'error': f'At most {EVIDENCE_MAX_EDGES} edges per request'},
+                                status=400)
+        try:
+            limit = int(data.get('per_edge_limit', 50))
+        except (TypeError, ValueError):
+            limit = 50
+        limit = max(1, min(limit, EVIDENCE_MAX_ROWS_PER_EDGE))
+
+        subj, obj, pred, idx, keys = [], [], [], [], []
+        for i, edge in enumerate(edges):
+            if not isinstance(edge, dict):
+                return JsonResponse({'success': False, 'error': 'Invalid edge'}, status=400)
+            key = str(edge.get('key', i))
+            predicate = str(edge.get('predicate', '')).upper()
+            pairs = edge.get('cui_pairs') or []
+            if not _PREDICATE_RE.match(predicate) or not isinstance(pairs, list):
+                return JsonResponse({'success': False, 'error': 'Invalid edge'}, status=400)
+            keys.append(key)
+            for pair in pairs[:50]:
+                if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                        or not all(isinstance(c, str) and _CUI_RE.match(c) for c in pair)):
+                    return JsonResponse({'success': False, 'error': 'Invalid CUI pair'},
+                                        status=400)
+                subj.append(pair[0])
+                obj.append(pair[1])
+                pred.append(predicate)
+                idx.append(i)
+
+        evidence = {k: {'pmid_data': {}, 'truncated': False} for k in keys}
+        if subj:
+            predication = _table('PREDICATION_SCHEMA', 'PREDICATION_TABLE')
+            sentence = _table('SENTENCE_SCHEMA', 'SENTENCE_TABLE')
+            query = f"""
+                SELECT k.idx, k.s, k.o, p.pmid, s.sentence
+                FROM unnest(%s::text[], %s::text[], %s::text[], %s::int[]) AS k(s, o, p, idx)
+                CROSS JOIN LATERAL (
+                    SELECT pr.pmid, pr.sentence_id
+                    FROM {predication} pr
+                    WHERE pr.subject_cui = k.s AND pr.object_cui = k.o AND pr.predicate = k.p
+                    ORDER BY pr.pmid DESC
+                    LIMIT %s
+                ) p
+                LEFT JOIN {sentence} s ON s.sentence_id = p.sentence_id
+            """
+            with connection.cursor() as cursor:
+                cursor.execute(query, [subj, obj, pred, idx, limit])
+                rows = cursor.fetchall()
+
+            per_pair_count = {}
+            for i, s_cui, o_cui, pmid, text in rows:
+                entry = evidence[keys[i]]
+                sentences = entry['pmid_data'].setdefault(str(pmid), [])
+                if text and text not in sentences:
+                    sentences.append(text)
+                pair_key = (i, s_cui, o_cui)
+                per_pair_count[pair_key] = per_pair_count.get(pair_key, 0) + 1
+                if per_pair_count[pair_key] >= limit:
+                    entry['truncated'] = True
+
+        return JsonResponse({'success': True, 'evidence': evidence})
+    except Exception as e:
+        logger.exception("Error loading edge evidence")
         return JsonResponse({'success': False, 'error': str(e)}, status=400)
 
 
