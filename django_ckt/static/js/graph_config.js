@@ -342,7 +342,9 @@ function setupFormSubmission() {
             min_pmids_degree3: $('#min_pmids_degree3').val(),
             pub_year_cutoff: $('#pub_year_cutoff').val(),
             predication_type: $('#PREDICATION_TYPE').val(),
-            semmeddb_version: $('#SemMedDBD_version').val()
+            semmeddb_version: $('#SemMedDBD_version').val(),
+            include_sentences: $('#include_sentences').is(':checked'),
+            force: $('#force_rebuild').is(':checked')
         };
 
         // Submit to API
@@ -364,14 +366,23 @@ function setupFormSubmission() {
  * Handle successful form submission
  * @param {Object} response - Server response
  */
+function escapeHtmlText(str) {
+    if (str === null || str === undefined) return '';
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+
 function handleFormSuccess(response) {
-    if (response.success && response.task_id) {
+    if (response.success && response.status === 'completed') {
+        // Same settings were already built: nothing to wait for
+        showGraphSuccess(response);
+    } else if (response.success && response.task_id) {
         // Show "in progress" state - start at 0% for consistent progress tracking
         $('#graph_progress_text').text('Initializing...');
         $('#graph_progress_bar').css('width', '0%');
         $('#graph_progress_status').html(
             '<strong style="color: #17a2b8;"><i class="fas fa-spinner fa-spin"></i> ' +
-            response.message + '</strong>'
+            escapeHtmlText(response.message) + '</strong>'
         );
 
         // Update validation feedback to show in-progress
@@ -427,12 +438,21 @@ function pollTaskStatus(taskId) {
                 } else if (statusResponse.status === 'failed') {
                     clearInterval(poller);
                     showGraphFailure(statusResponse);
+                } else if (statusResponse.status === 'queued') {
+                    // Waiting for a worker (another graph is being built)
+                    $('#graph_progress_text').text('Queued: waiting for the previous graph to finish...');
+                    if (statusResponse.message) {
+                        $('#graph_progress_status').html(
+                            '<strong style="color: #17a2b8;"><i class="fas fa-hourglass-half"></i> ' +
+                            escapeHtmlText(statusResponse.message) + '</strong>'
+                        );
+                    }
                 } else if (statusResponse.status === 'running') {
                     // Update progress message if available
                     if (statusResponse.message) {
                         $('#graph_progress_status').html(
                             '<strong style="color: #17a2b8;"><i class="fas fa-spinner fa-spin"></i> ' +
-                            statusResponse.message + '</strong>'
+                            escapeHtmlText(statusResponse.message) + '</strong>'
                         );
                     }
 
@@ -487,7 +507,8 @@ var logger_warn_count = 0;
 function showGraphSuccess(response) {
     $('#graph_progress_text').text('Graph created!');
     $('#graph_progress_bar').css('width', '100%').removeClass('progress-bar-animated');
-    $('#graph_progress_status').html('<strong style="color: #28a745;">✓ ' + (response.message || 'Graph created successfully!') + '</strong>');
+    $('#graph_progress_section').show();
+    $('#graph_progress_status').html('<strong style="color: #28a745;">✓ ' + escapeHtmlText(response.message || 'Graph created successfully!') + '</strong>');
 
     // Hide progress and show success message after 2 seconds
     setTimeout(function() {
@@ -497,7 +518,8 @@ function showGraphSuccess(response) {
         // Build a descriptive body for the notification
         var notifBody = response.message || 'Your knowledge graph has been created and is ready to use.';
         if (response.graph_name) {
-            notifBody = 'Graph "' + response.graph_name + '" created'
+            notifBody = 'Graph "' + response.graph_name + '" '
+                + (response.reused ? 'was already built with these settings' : 'created')
                 + (response.degree ? ' (degree ' + response.degree + ')' : '')
                 + ' — Go to Data Upload to load and visualize your graph.';
         }
@@ -518,7 +540,7 @@ function showGraphSuccess(response) {
             '<div class="alert alert-success mb-0">' +
             '<i class="fas fa-check-circle"></i> ' +
             '<strong>Graph Created!</strong><br>' +
-            (response.message || 'Graph created successfully!') +
+            escapeHtmlText(response.message || 'Graph created successfully!') +
             '</div>'
         );
 
@@ -546,8 +568,7 @@ function showGraphFailure(response) {
         .removeClass('progress-bar-animated progress-bar-striped')
         .addClass('bg-danger');
     $('#graph_progress_status').html(
-        '<strong style="color: #dc3545;"><i class="fas fa-times-circle"></i> ' +
-        (response.message || 'Graph creation failed.') + '</strong>'
+        '<strong style="color: #dc3545;"><i class="fas fa-times-circle"></i> Graph creation failed.</strong>'
     );
 
     setTimeout(function() {
@@ -579,10 +600,13 @@ function showFormError(errorMsg) {
     $('#create_graph_btn').prop('disabled', false);
 
     // Show error in validation feedback
+    // Messages can include the tail of the job's log: show them as plain text
     $('#validation_feedback_area').html(
         '<div class="alert alert-danger mb-0">' +
         '<i class="fas fa-exclamation-circle"></i> ' +
-        '<strong>Error:</strong> ' + errorMsg +
+        '<strong>Error:</strong> ' +
+        '<div style="white-space:pre-wrap;max-height:240px;overflow:auto;font-size:0.85em">' +
+        escapeHtmlText(errorMsg) + '</div>' +
         '</div>'
     );
 }
