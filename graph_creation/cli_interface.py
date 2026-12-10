@@ -74,7 +74,11 @@ Example usage:
     db_group.add_argument("--port", default="5432", help="Database port (default: 5432)")
     db_group.add_argument("--dbname", required=True, help="Database name")
     db_group.add_argument("--user", required=True, help="Database user")
-    db_group.add_argument("--password", required=True, help="Database password")
+    # The password may come from DB_PASSWORD / PGPASSWORD instead of the
+    # command line, so it does not appear in process listings.
+    _env_password = os.getenv("DB_PASSWORD") or os.getenv("PGPASSWORD")
+    db_group.add_argument("--password", required=_env_password is None, default=_env_password,
+                          help="Database password (default: $DB_PASSWORD or $PGPASSWORD)")
     db_group.add_argument("--schema", help="Database schema (optional)")
     
     # Analysis parameters
@@ -95,8 +99,14 @@ Example usage:
         "--degree",
         type=int,
         default=3,
-        choices=[1, 2, 3],
-        help="Number of degrees for graph traversal (1-3, default: 3). Controls the depth of relationships included in the graph."
+        help="Number of degrees for graph traversal (any positive integer, default: 3). Controls the depth of relationships included in the graph."
+    )
+    analysis_group.add_argument(
+        "--with-sentences",
+        action="store_true",
+        default=False,
+        help="Embed evidence sentences in the output files (slow, large files). "
+             "By default sentences are loaded on demand by the web app."
     )
     
     # Output parameters
@@ -206,6 +216,14 @@ def main():
         
         # Initialize and run analysis based on whether Markov blanket is enabled
         degree = yaml_config_data.get('degree') if yaml_config_data else getattr(args, 'degree', 3)
+        if degree is None or int(degree) < 1:
+            raise ValueError(f"degree must be a positive integer, got: {degree}")
+
+        # --with-sentences on the command line wins over the YAML setting
+        if args.with_sentences:
+            if yaml_config_data is None:
+                yaml_config_data = {}
+            yaml_config_data['include_sentences'] = True
 
         if args.markov_blanket:
             # Use MarkovBlanketAnalyzer for Markov blanket analysis
