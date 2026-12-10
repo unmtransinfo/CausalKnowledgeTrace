@@ -13,3 +13,5 @@ numpy
 scipy
 gunicorn>=21.2.0
 whitenoise>=6.6.0
+django-rq>=2.10,<3
+rq>=1.16,<2
