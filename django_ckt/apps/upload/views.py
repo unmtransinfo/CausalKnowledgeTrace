@@ -23,6 +23,44 @@ def _is_allowed_file(filename):
     return any(filename.lower().endswith(ext) for ext in ALLOWED_EXTENSIONS)
 
 
+def _graph_counts(full_path):
+    """(node_count, edge_count) for a graph file.
+
+    Parsing a 100-400 MB file on every page load made the list slow, so the
+    counts are cached, keyed by path, modification time and size: a file that
+    is rebuilt or replaced gets fresh counts.
+    """
+    from django.core.cache import cache
+
+    try:
+        st = os.stat(full_path)
+    except OSError:
+        return None, None
+    import hashlib
+    cache_key = 'graph_counts_' + hashlib.sha1(
+        f'{full_path}|{st.st_mtime_ns}|{st.st_size}'.encode('utf-8')).hexdigest()
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return tuple(cached)
+
+    node_count = None
+    edge_count = None
+    try:
+        with open(full_path, 'r') as f:
+            data = json.load(f)
+        meta = data.get('metadata', {})
+        node_count = meta.get('node_count')
+        edge_count = meta.get('edge_count')
+        if node_count is None:
+            elems = data.get('elements', data)
+            node_count = len(elems.get('nodes', []))
+            edge_count = len(elems.get('edges', []))
+    except Exception:
+        pass
+    cache.set(cache_key, [node_count, edge_count], timeout=30 * 24 * 3600)
+    return node_count, edge_count
+
+
 def _get_graph_dirs():
     """Return list of directories to search for graph files."""
     return [
@@ -162,21 +200,10 @@ def list_available_files(request):
                     continue
                 seen.add(filename)
                 full_path = os.path.join(directory, filename)
-                # Try to read metadata for node/edge counts
-                node_count = None
-                edge_count = None
-                try:
-                    with open(full_path, 'r') as f:
-                        data = json.load(f)
-                    meta = data.get('metadata', {})
-                    node_count = meta.get('node_count')
-                    edge_count = meta.get('edge_count')
-                    if node_count is None:
-                        elems = data.get('elements', data)
-                        node_count = len(elems.get('nodes', []))
-                        edge_count = len(elems.get('edges', []))
-                except Exception:
-                    pass
+                if not os.path.isfile(full_path):
+                    continue
+                # Node/edge counts (cached; see _graph_counts)
+                node_count, edge_count = _graph_counts(full_path)
                 files.append({
                     'name': filename,
                     'path': full_path,
