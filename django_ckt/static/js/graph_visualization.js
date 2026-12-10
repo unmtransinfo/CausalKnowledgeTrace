@@ -377,10 +377,6 @@
             });
         });
 
-        currentEvidenceRows = buildEvidenceRows(edgeInfoArray);
-        currentEvidencePage = 1;
-        currentEvidenceFilter = '';
-
         // Build header with node summary + evidence table
         var headerHtml = '<div class="node-info-summary">';
         headerHtml += '<h6 style="margin:0 0 8px"><i class="fas fa-circle" style="color:' + nodeColor + '"></i> ' + escapeHtml(data.label || data.id) + '</h6>';
@@ -389,9 +385,80 @@
         headerHtml += '</div>';
 
         var title = 'Node Information: ' + (data.label || data.id);
-        var html = headerHtml + renderEvidenceTable(title);
-        document.getElementById('infoPanelBody').innerHTML = html;
-        bindEvidenceEvents(title);
+
+        function render() {
+            currentEvidenceRows = buildEvidenceRows(edgeInfoArray);
+            currentEvidencePage = 1;
+            currentEvidenceFilter = '';
+            document.getElementById('infoPanelBody').innerHTML = headerHtml + renderEvidenceTable(title);
+            bindEvidenceEvents(title);
+        }
+        render();
+
+        // Graphs built without embedded sentences: load a few per edge now
+        var raws = edgeInfoArray.map(function(info) { return info.rawData; });
+        loadEvidenceThenRender(raws, EVIDENCE_NODE_LIMIT, render);
+    }
+
+    // ── Evidence on demand ──
+    // New graph files carry no sentences (they made files 100-400 MB); edges
+    // have evidence_lazy=true and cui_pairs instead, and the sentences are
+    // fetched from the server when needed. Older files with embedded
+    // pmid_data keep working exactly as before.
+    var EVIDENCE_EDGE_LIMIT = 200;   // sentences per relationship when an edge is clicked
+    var EVIDENCE_NODE_LIMIT = 20;    // per relationship when a node is clicked
+    var EVIDENCE_REPORT_LIMIT = 50;  // per relationship in the downloaded report
+    var EVIDENCE_BATCH = 300;        // edges per request (server maximum)
+    var evidenceRequestSeq = 0;
+
+    function needsEvidence(raw, limit) {
+        if (!raw || !raw.evidence_lazy || !Array.isArray(raw.cui_pairs) || !raw.cui_pairs.length) return false;
+        if (!raw.pmid_data) return true;
+        return !!raw._evidenceTruncated && (raw._evidenceLimit || 0) < limit;
+    }
+
+    function loadEvidence(raws, limit, onProgress) {
+        var todo = raws.filter(function(r) { return needsEvidence(r, limit); });
+        if (!todo.length) return Promise.resolve();
+        var batches = [];
+        for (var i = 0; i < todo.length; i += EVIDENCE_BATCH) batches.push(todo.slice(i, i + EVIDENCE_BATCH));
+        var done = 0;
+        return batches.reduce(function(chain, batch) {
+            return chain.then(function() {
+                var body = {
+                    per_edge_limit: limit,
+                    edges: batch.map(function(r, j) {
+                        return { key: String(j), predicate: r.predicate || 'CAUSES', cui_pairs: r.cui_pairs };
+                    }),
+                };
+                return apiPost(edgeEvidenceUrl, body).then(function(resp) {
+                    if (!resp || !resp.success) throw new Error((resp && resp.error) || 'Could not load evidence');
+                    batch.forEach(function(r, j) {
+                        var ev = resp.evidence[String(j)];
+                        if (!ev) return;
+                        r.pmid_data = ev.pmid_data;
+                        r._evidenceTruncated = !!ev.truncated;
+                        r._evidenceLimit = limit;
+                        delete r._evidenceError;
+                    });
+                    done += batch.length;
+                    if (onProgress) onProgress(done, todo.length);
+                });
+            });
+        }, Promise.resolve());
+    }
+
+    // Load what is missing, then re-render, unless the user has since
+    // clicked something else.
+    function loadEvidenceThenRender(raws, limit, render) {
+        if (!raws.some(function(r) { return needsEvidence(r, limit); })) return;
+        var seq = ++evidenceRequestSeq;
+        loadEvidence(raws, limit).then(function() {
+            if (seq === evidenceRequestSeq) render();
+        }).catch(function(err) {
+            raws.forEach(function(r) { if (!r.pmid_data && r.evidence_lazy) r._evidenceError = err.message; });
+            if (seq === evidenceRequestSeq) render();
+        });
     }
 
     // ── Evidence table helpers ──
@@ -399,10 +466,12 @@
     var currentEvidenceRows = [];
     var currentEvidencePage = 1;
     var currentEvidenceFilter = '';
+    var currentEvidenceTruncated = false;
 
     function buildEvidenceRows(edgeDataArray) {
         // edgeDataArray: array of { fromLabel, predicate, toLabel, pmid, sentence }
         var rows = [];
+        currentEvidenceTruncated = false;
         edgeDataArray.forEach(function(edgeInfo) {
             var rawData = edgeInfo.rawData || {};
             var pmidData = rawData.pmid_data || {};
@@ -411,16 +480,23 @@
             var predicate = rawData.predicate || rawData.relationship || rawData.label || '—';
             var fromCui = rawData.subject_cui ? ' [' + rawData.subject_cui + ']' : '';
             var toCui = rawData.object_cui ? ' [' + rawData.object_cui + ']' : '';
+            if (rawData._evidenceTruncated) currentEvidenceTruncated = true;
 
             var pmids = Object.keys(pmidData);
             if (pmids.length === 0) {
-                // No PMID data, add a single row
+                // No PMID data (yet): say why, add a single row
+                var placeholder = '—';
+                if (rawData.evidence_lazy && !rawData.pmid_data) {
+                    placeholder = rawData._evidenceError
+                        ? 'Could not load evidence: ' + rawData._evidenceError
+                        : 'Loading evidence…';
+                }
                 rows.push({
                     fromNode: fromLabel + fromCui,
                     predicate: predicate,
                     toNode: toLabel + toCui,
                     pmid: '—',
-                    sentence: '—',
+                    sentence: placeholder,
                 });
             } else {
                 pmids.forEach(function(pmid) {
@@ -475,7 +551,7 @@
         var pageRows = filtered.slice(startIdx, endIdx);
 
         var html = '<div class="evidence-header">';
-        html += '<h6 class="evidence-title"><i class="fas fa-arrow-right"></i> ' + title + '</h6>';
+        html += '<h6 class="evidence-title"><i class="fas fa-arrow-right"></i> ' + escapeHtml(title) + '</h6>';
         html += '<div class="evidence-search"><label>Search: <input type="text" id="evidenceSearchInput" value="' + escapeHtml(currentEvidenceFilter) + '"></label></div>';
         html += '</div>';
 
@@ -516,6 +592,11 @@
         }
         html += '<button class="btn btn-sm btn-outline-secondary" id="evidenceNext"' + (currentEvidencePage >= totalPages ? ' disabled' : '') + '>Next</button>';
         html += '</span></div>';
+
+        if (currentEvidenceTruncated) {
+            html += '<p class="text-muted small mb-0">Showing the most recent papers for each relationship. '
+                + 'Click a single edge to see more; PMID links open the full papers.</p>';
+        }
 
         return html;
     }
@@ -574,17 +655,21 @@
         var fromLabel = srcData ? (srcData.label || srcData.id) : data.from;
         var toLabel = tgtData ? (tgtData.label || tgtData.id) : data.to;
 
-        currentEvidenceRows = buildEvidenceRows([{
-            rawData: rawData,
-            fromLabel: fromLabel,
-            toLabel: toLabel,
-        }]);
-        currentEvidencePage = 1;
-        currentEvidenceFilter = '';
-
         var title = 'Edge Information: ' + fromLabel + ' → ' + toLabel;
-        document.getElementById('infoPanelBody').innerHTML = renderEvidenceTable(title);
-        bindEvidenceEvents(title);
+
+        function render() {
+            currentEvidenceRows = buildEvidenceRows([{
+                rawData: rawData,
+                fromLabel: fromLabel,
+                toLabel: toLabel,
+            }]);
+            currentEvidencePage = 1;
+            currentEvidenceFilter = '';
+            document.getElementById('infoPanelBody').innerHTML = renderEvidenceTable(title);
+            bindEvidenceEvents(title);
+        }
+        render();
+        loadEvidenceThenRender([rawData], EVIDENCE_EDGE_LIMIT, render);
     }
 
     function infoRow(label, value) {
@@ -625,6 +710,24 @@
 
     function downloadHtmlEvidence() {
         if (!edgesDataSet || !nodesDataSet) return;
+        // Fetch evidence for edges that do not have it yet, then build the report
+        var raws = [];
+        edgesDataSet.forEach(function(e) { if (e._rawData) raws.push(e._rawData); });
+        var btn = document.getElementById('btnDownloadEvidence');
+        var originalHtml = btn ? btn.innerHTML : '';
+        if (btn) btn.disabled = true;
+        loadEvidence(raws, EVIDENCE_REPORT_LIMIT, function(done, total) {
+            if (btn) btn.textContent = 'Loading evidence ' + done + '/' + total + '…';
+        }).then(function() {
+            buildEvidenceReport();
+        }).catch(function(err) {
+            alert('Could not load evidence for the report: ' + err.message);
+        }).then(function() {
+            if (btn) { btn.disabled = false; btn.innerHTML = originalHtml; }
+        });
+    }
+
+    function buildEvidenceReport() {
         var sections = '';
         edgesDataSet.forEach(function(e) {
             var raw = e._rawData || {};
