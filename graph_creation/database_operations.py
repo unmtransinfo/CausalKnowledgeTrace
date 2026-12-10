@@ -24,9 +24,18 @@ load_dotenv()
 from config_models import TimingContext
 
 
+# Arrays longer than this are shortened in logged SQL. Hop queries can carry
+# tens of thousands of CUIs / PMIDs; printing them in full made the job's
+# output huge (and the web app buffers that output in memory).
+LOG_MAX_ARRAY_ITEMS = int(os.getenv('GRAPH_LOG_MAX_ARRAY_ITEMS', '20'))
+
+
 def format_sql_query_for_logging(query: str, params: Union[List, Tuple]) -> str:
     """
     Format an SQL query with parameters substituted for logging purposes.
+
+    Long array parameters are shortened to their first few items plus a
+    count, so the log stays readable. The logged SQL is for reading only.
 
     Args:
         query: SQL query string with %s placeholders
@@ -56,6 +65,9 @@ def format_sql_query_for_logging(query: str, params: Union[List, Tuple]) -> str:
             # Handle array/list parameters for ANY operator
             # Convert list to PostgreSQL ARRAY literal: ARRAY['val1', 'val2', ...]
             array_items = []
+            hidden = max(0, len(param) - LOG_MAX_ARRAY_ITEMS)
+            if hidden:
+                param = list(param)[:LOG_MAX_ARRAY_ITEMS]
             for item in param:
                 if item is None:
                     array_items.append('NULL')
@@ -67,6 +79,8 @@ def format_sql_query_for_logging(query: str, params: Union[List, Tuple]) -> str:
                 else:
                     escaped_item = str(item).replace("'", "''")
                     array_items.append(f"'{escaped_item}'")
+            if hidden:
+                array_items.append(f"/* ... {hidden} more */")
             formatted_params.append(f"ARRAY[{', '.join(array_items)}]")
         else:
             # For other types, convert to string and quote
@@ -127,13 +141,26 @@ def execute_query_with_logging(cursor, query: str, params: Union[List, Tuple] = 
 class DatabaseOperations:
     """Helper class for database operations and queries."""
 
-    def __init__(self, config, threshold: int, timing_data: Dict, predication_types: List[str] = None, degree: int = 3, blocklist_cuis: List[str] = None, thresholds_by_degree: Dict[int, int] = None):
+    def __init__(self, config, threshold: int, timing_data: Dict, predication_types: List[str] = None, degree: int = 3, blocklist_cuis: List[str] = None, thresholds_by_degree: Dict[int, int] = None, include_sentences: bool = False):
         self.config = config
         self.threshold = threshold
         self.timing_data = timing_data
         self.predication_types = predication_types or ['CAUSES']
         self.degree = degree
         self.blocklist_cuis = blocklist_cuis or []
+
+        # When False (the default), evidence sentences are NOT copied into the
+        # graph files; the web app loads them when an edge is clicked. Set
+        # include_sentences: true in the YAML (or --with-sentences) for the
+        # old behaviour, e.g. for R scripts that read pmid_sentences.
+        self.include_sentences = bool(include_sentences)
+
+        # Pre-computed edge summary (see doc/perf/01_build_edge_summary.sql).
+        # GRAPH_USE_EDGE_SUMMARY: auto (use it if present and usable), on
+        # (require it), off (always use the old per-request aggregation).
+        self.edge_summary_table = os.getenv('DB_EDGE_SUMMARY_TABLE', 'public.edge_summary')
+        self.edge_summary_mode = os.getenv('GRAPH_USE_EDGE_SUMMARY', 'auto').strip().lower()
+        self.backend = None  # resolved on first use: 'summary' or 'legacy'
 
         # Support degree-specific thresholds
         if thresholds_by_degree:
@@ -160,7 +187,86 @@ class DatabaseOperations:
             print(f"Using degree-specific thresholds: {self.thresholds_by_degree}")
         else:
             print(f"Using single threshold for all degrees: {threshold}")
-    
+        print("Thresholds per hop: " + ", ".join(
+            f"{hop}={self.threshold_for_hop(hop)}" for hop in range(1, self.degree + 1)))
+
+    def threshold_for_hop(self, hop_level: int) -> int:
+        """Minimum PMID count for a hop.
+
+        Uses min_pmids_degree<hop> when defined. For a hop beyond the highest
+        defined degree (e.g. degree 4 when only 1-3 are set), reuse the
+        highest defined degree's threshold. Previously such hops fell back to
+        the degree-1 threshold, the loosest filter on the widest hop.
+        """
+        if hop_level in self.thresholds_by_degree:
+            return self.thresholds_by_degree[hop_level]
+        lower = [d for d in self.thresholds_by_degree if d < hop_level]
+        if lower:
+            return self.thresholds_by_degree[max(lower)]
+        return self.threshold
+
+    # ------------------------------------------------------------------
+    # Backend selection: pre-computed edge summary vs. old aggregation
+    # ------------------------------------------------------------------
+    def _split_table_name(self, name: str) -> Tuple[str, str]:
+        if '.' in name:
+            schema, table = name.split('.', 1)
+            return schema, table
+        return 'public', name
+
+    def resolve_backend(self, cursor) -> str:
+        """Decide whether this run can use the pre-computed edge summary.
+
+        Returns 'summary' or 'legacy'. In auto mode any problem (view missing,
+        meta missing, a requested threshold below the view's floor) falls back
+        to 'legacy' with a printed reason, so results never silently change.
+        """
+        if self.backend:
+            return self.backend
+
+        mode = self.edge_summary_mode
+        if mode in ('off', '0', 'false', 'no'):
+            self.backend = 'legacy'
+            print("Edge summary disabled (GRAPH_USE_EDGE_SUMMARY=off): using per-request aggregation")
+            return self.backend
+
+        def unavailable(reason: str) -> str:
+            if mode in ('on', '1', 'true', 'yes', 'require'):
+                raise RuntimeError(f"Edge summary required but not usable: {reason}")
+            print(f"Edge summary not used ({reason}): falling back to per-request aggregation")
+            self.backend = 'legacy'
+            return self.backend
+
+        schema, table = self._split_table_name(self.edge_summary_table)
+        cursor.execute("SELECT to_regclass(%s), to_regclass(%s)",
+                       [f"{schema}.{table}", f"{schema}.{table}_meta"])
+        view_oid, meta_oid = cursor.fetchone()
+        if view_oid is None:
+            return unavailable(f"{schema}.{table} does not exist")
+        if meta_oid is None:
+            return unavailable(f"{schema}.{table}_meta does not exist")
+
+        cursor.execute(f"SELECT min_pmids, source_table, built_at FROM {schema}.{table}_meta WHERE id = 1")
+        row = cursor.fetchone()
+        if not row:
+            return unavailable(f"{schema}.{table}_meta is empty")
+        floor, source_table, built_at = row
+
+        needed = min(self.threshold_for_hop(h) for h in range(1, self.degree + 1))
+        if needed < floor:
+            return unavailable(
+                f"requested min_pmids {needed} is below the summary's floor of {floor}")
+
+        expected_source = f"{self.predication_schema}.{self.predication_table}"
+        if source_table != expected_source:
+            print(f"Warning: edge summary was built from {source_table}, "
+                  f"but DB_PREDICATION_TABLE is {expected_source}")
+
+        print(f"Using pre-computed edge summary {schema}.{table} "
+              f"(floor min_pmids={floor}, built {built_at})")
+        self.backend = 'summary'
+        return self.backend
+
     def _create_cui_array_condition(self, field_name: str) -> str:
         """Create SQL condition for CUI array using ANY operator (optimized)"""
         return f"{field_name} = ANY(%s)"
@@ -465,7 +571,7 @@ class DatabaseOperations:
         predication_condition = self._create_predication_condition()
 
         # Get degree-specific threshold
-        degree_threshold = self.thresholds_by_degree.get(1, self.threshold)
+        degree_threshold = self.threshold_for_hop(1)
 
         # Optimized query using ANY operator with arrays instead of IN clauses
         query = f"""
@@ -513,7 +619,7 @@ class DatabaseOperations:
         blocklist_condition, blocklist_params = self._create_blocklist_conditions()
 
         # Get degree-specific threshold
-        degree_threshold = self.thresholds_by_degree.get(2, self.threshold)
+        degree_threshold = self.threshold_for_hop(2)
 
         # Optimized query using ANY operator with arrays instead of IN clauses
         query = f"""
@@ -554,7 +660,7 @@ class DatabaseOperations:
         blocklist_condition, blocklist_params = self._create_blocklist_conditions()
 
         # Get degree-specific threshold
-        degree_threshold = self.thresholds_by_degree.get(hop_level, self.threshold)
+        degree_threshold = self.threshold_for_hop(hop_level)
 
         # Simplified query using ANY operator directly - no CTE needed
         # This finds relationships where either subject or object is in the previous hop nodes
@@ -621,33 +727,59 @@ class DatabaseOperations:
         return cui_to_canonical_name
 
     def fetch_k_hop_relationships(self, cursor):
-        """Fetch causal relationships up to k hops using dynamic loop-based approach."""
-        all_links = []
+        """Fetch causal relationships up to k hops (breadth-first search).
+
+        Each node is expanded at most once: ``visited`` accumulates every CUI
+        seen so far (starting with the exposure and outcome CUIs), and the next
+        hop's frontier is only the CUIs that are new. Previously only the last
+        hop's CUIs were subtracted, so hubs found at hop 1 were expanded again
+        at hop 3, duplicating edges and inflating every later query.
+        """
+        backend = self.resolve_backend(cursor)
+
+        seeds = set(self.config.exposure_cui_list) | set(self.config.outcome_cui_list)
+        visited = set(seeds)
+        frontier = set(seeds)
+        seen_keys = set()
         all_detailed_assertions = []
-        current_hop_cuis = set()
 
-        # Iterate through each hop level dynamically
         for hop_level in range(1, self.degree + 1):
-            # For hop 1, we don't need previous CUIs; for others, we use the current frontier CUIs
-            previous_cuis = None if hop_level == 1 else current_hop_cuis
+            if hop_level > 1 and not frontier:
+                print(f"Hop {hop_level}: no new nodes to expand; stopping early")
+                break
 
-            # Fetch relationships for this hop level
-            detailed_assertions, links = self.fetch_n_hop_relationships(cursor, hop_level, previous_cuis)
+            print(f"Hop {hop_level}: expanding {len(frontier)} node(s), "
+                  f"min_pmids={self.threshold_for_hop(hop_level)}")
 
-            # Add results to overall collections
-            all_links.extend(links)
-            all_detailed_assertions.extend(detailed_assertions)
+            if backend == 'summary':
+                with TimingContext(f"hop_{hop_level}_fetch", self.timing_data):
+                    detailed_assertions = self._fetch_hop_from_summary(cursor, hop_level, frontier)
+            else:
+                previous_cuis = None if hop_level == 1 else frontier
+                detailed_assertions, _ = self.fetch_n_hop_relationships(cursor, hop_level, previous_cuis)
 
-            # Collect newly discovered CUIs from this hop to use as the frontier for the next hop
-            new_hop_cuis = set()
+            new_cuis = set()
+            added = 0
             for assertion in detailed_assertions:
-                new_hop_cuis.add(assertion['subject_cui'])
-                new_hop_cuis.add(assertion['object_cui'])
+                key = (assertion['subject_cui'], assertion['object_cui'], assertion['predicate'],
+                       assertion['subject_name'], assertion['object_name'])
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                all_detailed_assertions.append(assertion)
+                added += 1
+                new_cuis.add(assertion['subject_cui'])
+                new_cuis.add(assertion['object_cui'])
 
-            # Update current_hop_cuis to the NEW frontier nodes (nodes not seen before)
-            # so the next hop expands from the newly discovered nodes only
-            all_known_cuis = current_hop_cuis.copy()
-            current_hop_cuis = new_hop_cuis - all_known_cuis
+            frontier = new_cuis - visited
+            visited |= new_cuis
+            print(f"Hop {hop_level}: {added} new relationship(s), {len(frontier)} new node(s)")
+
+        current_hop_cuis = frontier
+
+        if backend == 'summary' and self.include_sentences and all_detailed_assertions:
+            with TimingContext("sentence_fetch", self.timing_data):
+                self._attach_sentences_by_edge(cursor, all_detailed_assertions)
 
         # Build CUI pair links directly from assertions.
         # Using CUIs as stable identifiers avoids the name-mismatch issues
@@ -676,12 +808,14 @@ class DatabaseOperations:
 
         # Collect all PMID-sentence_id pairs for sentence fetching
         all_pmid_sentence_pairs = []
-        for row in results:
-            _, _, _, _, _, _, pmid_list, pmid_sentence_id_list = row
-            if pmid_sentence_id_list:
-                all_pmid_sentence_pairs.extend(pmid_sentence_id_list.split(','))
+        if self.include_sentences:
+            for row in results:
+                _, _, _, _, _, _, pmid_list, pmid_sentence_id_list = row
+                if pmid_sentence_id_list:
+                    all_pmid_sentence_pairs.extend(pmid_sentence_id_list.split(','))
 
-        # Fetch sentences for all PMID-sentence_id pairs
+        # Fetch sentences for all PMID-sentence_id pairs (only when they are
+        # to be embedded; otherwise the web app loads them on demand)
         pmid_sentences = self.fetch_causal_sentences_by_sentence_id(cursor, all_pmid_sentence_pairs) if all_pmid_sentence_pairs else {}
 
         for row in results:
@@ -717,3 +851,110 @@ class DatabaseOperations:
             })
 
         return detailed_assertions
+
+    # ------------------------------------------------------------------
+    # Fast path: pre-computed edge summary
+    # ------------------------------------------------------------------
+    # Frontier CUIs are sent in chunks so a single statement never carries an
+    # enormous array. Edges that show up in two chunks are de-duplicated by
+    # the caller.
+    SUMMARY_CHUNK_SIZE = int(os.getenv('GRAPH_SUMMARY_CHUNK_SIZE', '5000'))
+
+    def _fetch_hop_from_summary(self, cursor, hop_level: int, frontier: Set[str]) -> List[Dict]:
+        """Fetch every summarized edge touching ``frontier`` for one hop.
+
+        Each lookup is an index scan on edge_summary (by subject, then by
+        object), instead of grouping the 130M-row predication table.
+        """
+        frontier_list = sorted(c for c in frontier if c)
+        if not frontier_list:
+            return []
+
+        threshold = self.threshold_for_hop(hop_level)
+        blocklist = list(self.blocklist_cuis)
+        block_sql = ("\n              AND e.subject_cui <> ALL(%s) AND e.object_cui <> ALL(%s)"
+                     if blocklist else "")
+
+        query = f"""
+        SELECT e.subject_name, e.object_name, e.n_pmids, e.subject_cui, e.object_cui,
+               e.predicate, e.pmids
+        FROM {self.edge_summary_table} e
+        WHERE e.subject_cui = ANY(%s)
+          AND e.predicate = ANY(%s)
+          AND e.n_pmids >= %s{block_sql}
+        UNION ALL
+        SELECT e.subject_name, e.object_name, e.n_pmids, e.subject_cui, e.object_cui,
+               e.predicate, e.pmids
+        FROM {self.edge_summary_table} e
+        WHERE e.object_cui = ANY(%s)
+          AND NOT (e.subject_cui = ANY(%s))
+          AND e.predicate = ANY(%s)
+          AND e.n_pmids >= %s{block_sql}
+        """
+
+        hop_name = self._get_hop_name(hop_level)
+        assertions = []
+        for start in range(0, len(frontier_list), self.SUMMARY_CHUNK_SIZE):
+            chunk = frontier_list[start:start + self.SUMMARY_CHUNK_SIZE]
+            block_params = [blocklist, blocklist] if blocklist else []
+            params = ([chunk, list(self.predication_types), threshold] + block_params +
+                      [chunk, chunk, list(self.predication_types), threshold] + block_params)
+            execute_query_with_logging(cursor, query, params)
+            for (subject_name, object_name, n_pmids, subject_cui, object_cui,
+                 predicate, pmids) in cursor.fetchall():
+                assertions.append({
+                    "subject_name": subject_name,
+                    "subject_cui": subject_cui,
+                    "predicate": predicate,
+                    "object_name": object_name,
+                    "object_cui": object_cui,
+                    "evidence_count": n_pmids,
+                    "relationship_degree": hop_name,
+                    "pmid_data": {str(p): {"sentences": []} for p in (pmids or [])},
+                })
+
+        # Deterministic order, matching the old ORDER BY subject_name
+        assertions.sort(key=lambda a: (a["subject_name"] or "", a["object_name"] or "",
+                                       a["predicate"] or ""))
+        return assertions
+
+    SENTENCE_EDGE_BATCH = int(os.getenv('GRAPH_SENTENCE_EDGE_BATCH', '500'))
+
+    def _attach_sentences_by_edge(self, cursor, assertions: List[Dict]) -> None:
+        """Fill pmid_data sentences for each edge (only with include_sentences).
+
+        Sentences are matched per edge (subject, object, predicate), so an edge
+        only lists the sentences that actually state it. Uses the
+        predication_spo_idx index created by 01_build_edge_summary.sql.
+        """
+        by_key: Dict[Tuple[str, str, str], Dict] = {}
+        for a in assertions:
+            by_key.setdefault((a["subject_cui"], a["object_cui"], a["predicate"]), a)
+        keys = list(by_key.keys())
+        print(f"Fetching evidence sentences for {len(keys)} edges...")
+
+        query = f"""
+        SELECT k.s, k.o, k.p, p.pmid, s.sentence
+        FROM unnest(%s::text[], %s::text[], %s::text[]) AS k(s, o, p)
+        JOIN {self.predication_schema}.{self.predication_table} p
+          ON p.subject_cui = k.s AND p.object_cui = k.o AND p.predicate = k.p
+        JOIN {self.sentence_schema}.{self.sentence_table} s
+          ON s.sentence_id = p.sentence_id
+        """
+        for start in range(0, len(keys), self.SENTENCE_EDGE_BATCH):
+            batch = keys[start:start + self.SENTENCE_EDGE_BATCH]
+            execute_query_with_logging(cursor, query, [
+                [k[0] for k in batch], [k[1] for k in batch], [k[2] for k in batch]])
+            for s_cui, o_cui, pred, pmid, sentence in cursor.fetchall():
+                assertion = by_key.get((s_cui, o_cui, pred))
+                if assertion is None or sentence is None:
+                    continue
+                entry = assertion["pmid_data"].setdefault(str(pmid), {"sentences": []})
+                if sentence not in entry["sentences"]:
+                    entry["sentences"].append(sentence)
+
+        # Assertions sharing a key (name variants) share the same evidence
+        for a in assertions:
+            source = by_key[(a["subject_cui"], a["object_cui"], a["predicate"])]
+            if source is not a:
+                a["pmid_data"] = source["pmid_data"]
