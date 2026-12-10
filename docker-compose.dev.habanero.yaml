@@ -1,0 +1,107 @@
+# =============================================================================
+# Dev stack on habanero, ALONGSIDE production: isolation + resource caps
+# =============================================================================
+# Use together with docker-compose.dev.yaml, always with the project name
+# ckt-dev (set below), from this checkout:
+#
+#   docker compose -f docker-compose.dev.yaml -f docker-compose.dev.habanero.yaml \
+#                  --env-file .env.dev up --build -d
+#
+# Why each setting exists (prod must not be affected):
+#   name: ckt-dev        Own compose project, so `down`/`up` can never touch
+#                        prod's containers (project "causalknowledgetrace").
+#                        Volumes get the ckt-dev_ prefix: a fresh dev DB, not
+#                        prod's pgdata-prod and not the old half-restored
+#                        causalknowledgetrace_pgdata-dev (left untouched).
+#   127.0.0.1 ports      Dev DB and dev app reachable only from habanero itself
+#                        (use an SSH tunnel for the browser). Prod's ports are
+#                        5433/3838/6379; dev uses 5434/3837 and Redis has none.
+#   blkio limits         The disk is one rotational RAID array shared with prod.
+#                        Caps keep the restore / summary build from starving
+#                        prod's I/O. Raise the DEV_* variables off-hours.
+#   cpu_shares 256       Under CPU contention prod (default 1024) gets 4x more.
+#   memory limits        Page cache used by dev counts against these limits, so
+#                        dev cannot evict more than this from the host's cache.
+#   statement_timeout    Same 5-minute limit as prod, so testing proves the new
+#                        code works under prod's rule. The graph job and the
+#                        summary build override it for their own sessions only.
+# =============================================================================
+
+name: ckt-dev
+
+services:
+  db-dev:
+    ports: !override
+      - "127.0.0.1:${DB_PORT}:${DB_PORT}"
+    command: !override
+      - "postgres"
+      - "-c"
+      - "port=${DB_PORT}"
+      - "-c"
+      - "statement_timeout=300000"
+      - "-c"
+      - "shared_buffers=4GB"
+      - "-c"
+      - "work_mem=256MB"
+      - "-c"
+      - "maintenance_work_mem=2GB"
+      - "-c"
+      - "max_parallel_workers_per_gather=4"
+    shm_size: 6g
+    volumes: !override
+      # Prod's backup folder, read-only (nothing is written to it)
+      - ${CKT_BACKUP_DIR:?Set CKT_BACKUP_DIR in .env.dev}:/causalehr_backup:ro
+      - ./restore.sh:/docker-entrypoint-initdb.d/restore.sh:ro
+      - pgdata-dev:/var/lib/postgresql/data
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "${DEV_DB_CPUS:-8}"
+          memory: ${DEV_DB_MEMORY:-24G}
+        reservations:
+          cpus: "1"
+          memory: 2G
+    blkio_config:
+      device_read_bps:
+        - path: /dev/sda
+          rate: "${DEV_READ_BPS:-100mb}"
+      device_write_bps:
+        - path: /dev/sda
+          rate: "${DEV_WRITE_BPS:-60mb}"
+      device_read_iops:
+        - path: /dev/sda
+          rate: ${DEV_READ_IOPS:-400}
+      device_write_iops:
+        - path: /dev/sda
+          rate: ${DEV_WRITE_IOPS:-300}
+
+  django-dev:
+    ports: !override
+      - "127.0.0.1:${DJANGO_PORT:-3837}:${DJANGO_PORT:-3837}"
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 8G
+
+  worker-dev:
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "4"
+          memory: 8G
+    blkio_config:
+      device_write_bps:
+        - path: /dev/sda
+          rate: "${DEV_WRITE_BPS:-60mb}"
+
+  redis-dev:
+    cpu_shares: 256
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 512M
