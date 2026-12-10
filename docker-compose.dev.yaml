@@ -58,14 +58,24 @@ services:
       - "${DJANGO_PORT:-3837}:${DJANGO_PORT:-3837}"
     env_file:
       - .env.dev
-    environment:
+    environment: &django-dev-env
       - DB_HOST=db-dev
       - DB_PORT=${DB_PORT}
       - ENVIRONMENT=development
+      # Graph jobs go to the Redis queue and run in worker-dev, one at a time
+      - REDIS_URL=redis://redis-dev:6379/0
+      - GRAPH_QUEUE_BACKEND=rq
+      # Use the pre-computed edge summary when it exists (doc/perf/README.md)
+      - GRAPH_USE_EDGE_SUMMARY=auto
+      # Statement timeout for the graph job's own DB connection only
+      - GRAPH_STATEMENT_TIMEOUT=30min
+      - GRAPH_CREATION_TIMEOUT=7200
     depends_on:
       db-dev:
         condition: service_healthy
-    volumes:
+      redis-dev:
+        condition: service_healthy
+    volumes: &django-dev-volumes
       - ./django_ckt:/app
       - ./causal_analysis:/app/causal_analysis:ro
       - ./graph_creation:/app/graph_creation:ro
@@ -75,6 +85,42 @@ services:
       sh -c "chown -R django:django /app/graph_creation/result &&
              python manage.py migrate --noinput &&
              python manage.py runserver 0.0.0.0:${DJANGO_PORT:-3837}"
+
+  # ---------------------------------------------------------------------------
+  # Redis: job queue + shared cache for job status (internal only, no port)
+  # ---------------------------------------------------------------------------
+  redis-dev:
+    image: redis:7-alpine
+    container_name: redis-dev
+    networks:
+      - ckt-dev-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Graph worker: builds graphs from the queue, one job at a time
+  # ---------------------------------------------------------------------------
+  worker-dev:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.django
+    container_name: worker-dev
+    networks:
+      - ckt-dev-network
+    env_file:
+      - .env.dev
+    environment: *django-dev-env
+    depends_on:
+      db-dev:
+        condition: service_healthy
+      redis-dev:
+        condition: service_healthy
+    volumes: *django-dev-volumes
+    user: django
+    command: python manage.py rqworker graphs
 
 networks:
   ckt-dev-network:
