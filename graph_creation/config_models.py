@@ -6,6 +6,8 @@ This module contains configuration classes, constants, YAML support,
 and validation functions for the Markov blanket analysis script.
 """
 
+import os
+import re
 import time
 import yaml
 from dataclasses import dataclass
@@ -85,6 +87,13 @@ def load_yaml_config(yaml_file_path: str) -> Dict:
                 2: threshold_degree2,
                 3: threshold_degree3
             }
+            # Optional thresholds for degree 4 and above (min_pmids_degree4, ...).
+            # Hops without their own key reuse the highest defined degree's
+            # threshold (see DatabaseOperations.threshold_for_hop).
+            for key, value in yaml_config.items():
+                match = re.fullmatch(r'min_pmids_degree(\d+)', str(key))
+                if match and value is not None and int(match.group(1)) > 3:
+                    thresholds_by_degree[int(match.group(1))] = int(value)
         elif has_old_format:
             # Old format with single threshold for all degrees
             threshold = yaml_config.get('min_pmids', 50)
@@ -124,7 +133,12 @@ def load_yaml_config(yaml_file_path: str) -> Dict:
             if not predication_types:
                 predication_types = ['CAUSES']  # fallback if all were invalid
 
+        # Embed evidence sentences in the output files? Off by default: the
+        # web app loads them on demand, which keeps graph files small.
+        include_sentences = bool(yaml_config.get('include_sentences', False))
+
         return {
+            'include_sentences': include_sentences,
             'exposure_cuis': exposure_cuis,
             'outcome_cuis': outcome_cuis,
             'blocklist_cuis': blocklist_cuis,
@@ -318,8 +332,19 @@ def create_db_config(host: str, port: int, dbname: str, user: str, password: str
         "user": user,
         "password": password
     }
+    options = []
     if schema:
-        config["options"] = f"-c search_path={schema}"
+        options.append(f"-c search_path={schema}")
+    # Statement timeout for THIS connection only (the graph job). The server's
+    # own setting (5 min on prod) is left unchanged for everything else.
+    # GRAPH_STATEMENT_TIMEOUT accepts Postgres units, e.g. 30min, 0 = no limit.
+    statement_timeout = os.getenv('GRAPH_STATEMENT_TIMEOUT', '').strip()
+    if statement_timeout:
+        if not re.fullmatch(r'\d+\s*(ms|s|min|h|d)?', statement_timeout):
+            raise ValueError(f"Invalid GRAPH_STATEMENT_TIMEOUT: {statement_timeout!r}")
+        options.append(f"-c statement_timeout={statement_timeout.replace(' ', '')}")
+    if options:
+        config["options"] = " ".join(options)
     return config
 
 def validate_arguments(args):
