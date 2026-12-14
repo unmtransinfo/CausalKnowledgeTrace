@@ -26,6 +26,49 @@
     // ── Physics strength (maps to gravitationalConstant, user-adjustable) ──
     var physicsStrength = -150;
 
+    // ── Big-graph limits (keep the browser responsive) ──
+    // vis-network's improvedLayout (Kamada-Kawai + clustering) runs in one
+    // blocking step before the first draw; with thousands of nodes it freezes
+    // the tab ("Page unresponsive"). Above this size we skip it, run fewer
+    // stabilization steps, and stop physics once the layout has settled.
+    var BIG_GRAPH_NODES = 1000;
+    var BIG_GRAPH_EDGES = 3000;
+
+    function isBigGraph(nodeCount, edgeCount) {
+        return nodeCount > BIG_GRAPH_NODES || (edgeCount || 0) > BIG_GRAPH_EDGES;
+    }
+
+    // Small status badge over the graph while the layout is computed
+    function showLayoutStatus(text) {
+        var el = document.getElementById('layoutStatusBadge');
+        if (!el) {
+            el = document.createElement('div');
+            el.id = 'layoutStatusBadge';
+            el.style.cssText = 'position:fixed;top:70px;left:50%;transform:translateX(-50%);' +
+                'z-index:2000;background:#263238;color:#fff;padding:6px 14px;border-radius:4px;' +
+                'font-size:0.85rem;box-shadow:0 2px 6px rgba(0,0,0,.3);';
+            document.body.appendChild(el);
+        }
+        el.textContent = text;
+        el.style.display = 'block';
+    }
+
+    function hideLayoutStatus() {
+        var el = document.getElementById('layoutStatusBadge');
+        if (el) el.style.display = 'none';
+    }
+
+    // Run stabilization for a big graph, then turn physics off so the
+    // browser is not re-simulating thousands of nodes on every frame.
+    function stabilizeThenFreeze(iterations) {
+        if (!network) return;
+        var nodeCount = nodesDataSet.length, edgeCount = edgesDataSet.length;
+        if (!isBigGraph(nodeCount, edgeCount)) return;
+        showLayoutStatus('Laying out ' + nodeCount + ' nodes / ' + edgeCount + ' edges…');
+        network.setOptions({ physics: getPhysicsOptions(nodeCount, edgeCount) });
+        network.stabilize(iterations);
+    }
+
     // ── Build physics options matching Shiny/visNetwork (dag_visualization.R) ──
     // R thresholds: is_large_graph = node_count > 5000 || edge_count > 15000
     // Small: forceAtlas2Based, gravitationalConstant=-150, centralGravity=0.01,
@@ -35,19 +78,23 @@
     function getPhysicsOptions(nodeCount, edgeCount) {
         edgeCount = edgeCount || 0;
         var isLarge = nodeCount > 5000 || edgeCount > 15000;
-        if (isLarge) {
+        var big = isBigGraph(nodeCount, edgeCount);
+        if (isLarge || big) {
             return {
                 enabled: true,
                 solver: 'barnesHut',
                 barnesHut: {
-                    gravitationalConstant: physicsStrength * 1.5,
-                    centralGravity: 0.2,
-                    springLength: 140,
+                    gravitationalConstant: physicsStrength * (isLarge ? 1.5 : 10),
+                    centralGravity: isLarge ? 0.2 : 0.3,
+                    springLength: isLarge ? 140 : 160,
                     springConstant: 0.08,
                     damping: 0.9,
-                    avoidOverlap: 0.2,
+                    // Overlap avoidance is the costliest force; skip it on big graphs
+                    avoidOverlap: 0,
                 },
-                stabilization: { enabled: true, iterations: 1000 },
+                // Fewer steps, in small batches so the page stays responsive
+                stabilization: { enabled: true, iterations: isLarge ? 250 : 400,
+                                 updateInterval: 10, fit: true },
             };
         }
         return {
@@ -192,11 +239,18 @@
 
         // Compute metrics and build vis DataSets
         var metrics = computeNodeMetrics(rawElements);
-        nodesDataSet = new vis.DataSet(metrics.visNodes);
-        edgesDataSet = new vis.DataSet(metrics.visEdges);
         var nodeCount = metrics.nodeCount;
         var edgeCount = metrics.edgeCount;
         var isLarge = nodeCount > 5000 || edgeCount > 15000;
+        var big = isBigGraph(nodeCount, edgeCount);
+
+        // Shadows are drawn for every node on every frame: drop them on big graphs
+        if (big) {
+            metrics.visNodes.forEach(function(n) { n.shadow = false; });
+            showLayoutStatus('Laying out ' + nodeCount + ' nodes / ' + edgeCount + ' edges…');
+        }
+        nodesDataSet = new vis.DataSet(metrics.visNodes);
+        edgesDataSet = new vis.DataSet(metrics.visEdges);
 
         var container = document.getElementById('cy');
         var data = { nodes: nodesDataSet, edges: edgesDataSet };
@@ -215,6 +269,9 @@
                 hover: !isLarge ? true : true,
                 hoverConnectedEdges: !isLarge,  // R: FALSE for large
                 tooltipDelay: isLarge ? 200 : 300,  // R: 200 (large) / 300 (small)
+                // Skip drawing edges while panning/zooming big graphs
+                hideEdgesOnDrag: big,
+                hideEdgesOnZoom: big,
                 keyboard: { enabled: true, speed: { x: 10, y: 10, zoom: 0.02 } },
                 navigationButtons: true,
                 selectConnectedEdges: true,
@@ -231,10 +288,28 @@
             },
             layout: {
                 randomSeed: 123,  // R: visLayout(randomSeed = 123)
+                // Kamada-Kawai pre-layout blocks the page on big graphs
+                improvedLayout: !big,
             },
         };
 
         network = new vis.Network(container, data, options);
+
+        if (big) {
+            network.on('stabilizationProgress', function(p) {
+                var pct = Math.round(100 * p.iterations / Math.max(p.total, 1));
+                showLayoutStatus('Laying out ' + nodeCount + ' nodes / ' + edgeCount +
+                                 ' edges… ' + pct + '%');
+            });
+        }
+        // After the layout settles, stop physics on big graphs (nodes stay
+        // draggable; "Re-layout" runs it again).
+        network.on('stabilizationIterationsDone', function() {
+            hideLayoutStatus();
+            if (isBigGraph(nodesDataSet.length, edgesDataSet.length)) {
+                network.setOptions({ physics: { enabled: false } });
+            }
+        });
 
         // ── Event bindings ──
         network.on('click', function(params) {
@@ -259,13 +334,14 @@
         document.getElementById('btnRemoveSelected').disabled = false;
 
         // Highlight: fade all, then restore selected + neighbors
-        var connEdgeIds = network.getConnectedEdges(nodeId);
-        var connNodeIds = network.getConnectedNodes(nodeId);
+        // Sets: indexOf over thousands of edges per element froze big graphs
+        var connEdgeIds = new Set(network.getConnectedEdges(nodeId));
+        var connNodeIds = new Set(network.getConnectedNodes(nodeId));
 
         // Fade non-connected nodes
         var updates = [];
         nodesDataSet.forEach(function(n) {
-            if (n.id !== nodeId && connNodeIds.indexOf(n.id) === -1) {
+            if (n.id !== nodeId && !connNodeIds.has(n.id)) {
                 updates.push({ id: n.id, opacity: 0.12, _wasFaded: true });
             }
         });
@@ -274,7 +350,7 @@
         // Fade non-connected edges
         var edgeUpdates = [];
         edgesDataSet.forEach(function(e) {
-            if (connEdgeIds.indexOf(e.id) === -1) {
+            if (!connEdgeIds.has(e.id)) {
                 edgeUpdates.push({ id: e.id, color: { opacity: 0.04 }, _wasFaded: true });
             }
         });
@@ -870,6 +946,11 @@
         if (name === 'physics') {
             var nodeCount = nodesDataSet.length;
             var edgeCount = edgesDataSet.length;
+            if (isBigGraph(nodeCount, edgeCount)) {
+                // Bounded run, then physics is switched off again
+                stabilizeThenFreeze(nodeCount > 5000 || edgeCount > 15000 ? 250 : 400);
+                return;
+            }
             network.setOptions({ physics: getPhysicsOptions(nodeCount, edgeCount) });
         } else {
             // Disable physics for non-physics layouts
